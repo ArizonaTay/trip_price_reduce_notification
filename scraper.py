@@ -6,6 +6,7 @@ import sys
 import requests
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
+from urllib.parse import parse_qs, urlencode, urlparse
 
 load_dotenv()
 
@@ -45,7 +46,7 @@ def _debug_page(page, tag):
     print(f"  Debug files saved: debug_{safe}.png / .html")
 
 
-def scrape_hotel_price(hotel):
+def _scrape_hotel_price_with_browser(hotel):
     url = hotel["url"]
     room_name = hotel["room_name"]
     print(f"Scraping {hotel['name']} — looking for room: {room_name}")
@@ -87,9 +88,11 @@ def scrape_hotel_price(hotel):
         page.wait_for_timeout(5000)
 
         current_url = page.url
-        if "signin" in current_url.lower() or "login" in current_url.lower():
+        blocked_url = current_url.lower()
+        if any(token in blocked_url for token in ("signin", "login", "verify.trip", "tripverify")):
+            print(f"  Trip.com blocked the browser: {current_url[:200]}")
             _debug_page(page, "login_redirect")
-            raise Exception("Redirected to login — anti-bot triggered")
+            raise Exception("Redirected to login or verification — anti-bot triggered")
 
         target_price = None
         currency = ""
@@ -414,6 +417,156 @@ def scrape_hotel_price(hotel):
             raise Exception(f"Could not find any price >= ${MIN_PRICE_FALLBACK}")
 
         return target_price, currency
+
+
+LIST_PAGE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+
+
+def _query_value(query, name, default=""):
+    for key, values in query.items():
+        if key.lower() == name.lower() and values:
+            return values[0]
+    return default
+
+
+def _decode_list_page(html):
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', html, re.S)
+    if not chunks:
+        raise Exception("Hotel list page did not contain SSR data")
+    payload = "".join(json.loads(f'"{chunk}"') for chunk in chunks)
+    marker = '"initListData"'
+    if marker not in payload:
+        raise Exception("Hotel list page has no initListData")
+    start = payload.index(marker)
+    data, _ = json.JSONDecoder().raw_decode(payload, payload.index("{", start))
+    return data
+
+
+def scrape_hotel_price_from_list(hotel):
+    """Read the room price from Trip.com's server-rendered hotel list page.
+
+    The detail-page DOM and the room-list JSON API are protected by Trip.com's
+    anti-bot verification, which frequently blocks datacenter IPs such as
+    GitHub Actions runners. The public hotel list page still returns a
+    server-rendered payload containing the cheapest offer for each hotel,
+    including the room name and nightly price.
+    """
+    parsed = urlparse(hotel["url"])
+    query = parse_qs(parsed.query)
+    hotel_id = _query_value(query, "hotelId")
+    city_id = _query_value(query, "cityId")
+    check_in = _query_value(query, "checkIn")
+    check_out = _query_value(query, "checkOut")
+    if not all([hotel_id, city_id, check_in, check_out]):
+        raise ValueError("URL is missing hotelId, cityId, checkIn, or checkOut")
+
+    site = parsed.netloc or "sg.trip.com"
+    currency = hotel.get("currency") or "SGD"
+    list_url = "https://{}/hotels/list?{}".format(
+        site,
+        urlencode({
+            "city": city_id,
+            "checkin": check_in,
+            "checkout": check_out,
+            "adult": _query_value(query, "adult", "2"),
+            "crn": _query_value(query, "crn", "1"),
+            "curr": currency,
+            "locale": "en-SG",
+        }),
+    )
+    print(f"  Fetching hotel-list fallback: {list_url}")
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": LIST_PAGE_UA,
+        "Accept-Language": "en-SG,en;q=0.9",
+    })
+    try:
+        session.get(f"https://{site}/", timeout=30)
+    except requests.RequestException as e:
+        print(f"  Warning: could not warm up list session: {e}")
+
+    resp = session.get(list_url, headers={"Referer": f"https://{site}/"}, timeout=45)
+    resp.raise_for_status()
+    data = _decode_list_page(resp.text)
+
+    target = None
+    for item in data.get("hotelList", []) or []:
+        info = item.get("hotelInfo", {}) or {}
+        if str(info.get("summary", {}).get("hotelId", "")) == str(hotel_id):
+            target = item
+            break
+    if target is None:
+        raise Exception(
+            f"Hotel {hotel_id} was not in Trip.com's first hotel-list page for city {city_id}"
+        )
+
+    wanted_room = re.sub(r"\s+", " ", hotel["room_name"]).strip().lower()
+    for offer in target.get("roomInfo", []) or []:
+        summary = offer.get("summary", {}) or {}
+        name = re.sub(r"\s+", " ", summary.get("physicsName", "") or "").strip().lower()
+        if wanted_room not in name:
+            continue
+        price_info = offer.get("priceInfo", {}) or {}
+        try:
+            price = float(price_info.get("price"))
+        except (TypeError, ValueError):
+            price = None
+        if price is None or price < MIN_PRICE:
+            m = re.search(r"[\d,]+(?:\.\d+)?", price_info.get("displayPrice", "") or "")
+            price = float(m.group().replace(",", "")) if m else None
+        if price is None or price < MIN_PRICE:
+            continue
+
+        found_currency = price_info.get("currency") or currency
+        promos = (
+            ((offer.get("priceInfoLayer") or {}).get("payInfo") or {})
+            .get("promotion", {})
+            .get("items", [])
+        )
+        promo_text = ", ".join(
+            f"{p.get('title')} {p.get('content')}" for p in promos
+        ) or "none"
+        print(
+            f"  Found on hotel-list page: {found_currency}{price:g} "
+            f"({summary.get('physicsName')}; promos: {promo_text})"
+        )
+        return price, found_currency
+
+    raise Exception(
+        f"Room '{hotel['room_name']}' was not in hotel {hotel_id}'s list-page offers"
+    )
+
+
+def scrape_hotel_price(hotel):
+    # GitHub Actions runners are commonly challenged by Trip.com's anti-bot
+    # verification, so prefer the server-rendered list page there. Locally the
+    # browser remains the primary path because it shows the fully personalized
+    # price, with the list page as a fallback if the browser is challenged.
+    prefer_list = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+
+    if prefer_list:
+        try:
+            return scrape_hotel_price_from_list(hotel)
+        except Exception as e:
+            print(f"  Hotel-list fallback failed: {e}")
+            print("  Trying browser scrape instead...")
+
+    try:
+        return _scrape_hotel_price_with_browser(hotel)
+    except Exception as browser_error:
+        if prefer_list:
+            raise
+        print(f"  Browser scrape failed: {browser_error}")
+        print("  Trying hotel-list fallback...")
+        try:
+            return scrape_hotel_price_from_list(hotel)
+        except Exception as list_error:
+            print(f"  Hotel-list fallback failed: {list_error}")
+            raise browser_error
 
 
 def main():

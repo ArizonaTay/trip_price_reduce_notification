@@ -93,6 +93,7 @@ python scraper.py
 ## How it works
 
 - Uses **Playwright** (headless Chromium) to scrape Trip.com hotel pages with anti-bot detection evasion (custom user agent, `navigator.webdriver` override).
+- **GitHub Actions fallback:** Trip.com often redirects datacenter/CI IPs to a login or verification page. On GitHub Actions the scraper therefore reads the server-rendered hotel-list page and matches the tracked room there. Locally it also falls back to this list page if the browser gets redirected or challenged.
 - Employs **three scraping strategies** in order:
   1. **JS DOM traversal** — finds leaf elements matching the room name, walks up to the room card container, collects all prices within, and picks the lowest.
   2. **CSS card selectors** — queries common room card CSS classes, locates the card containing the room name, and extracts the price near it.

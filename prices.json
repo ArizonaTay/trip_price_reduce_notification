@@ -5,5 +5,12 @@
     "url": "https://sg.trip.com/hotels/detail/?cityEnName=Dunhuang&cityId=11&hotelId=605636&checkIn=2027-06-19&checkOut=2027-06-24",
     "last_price": 49.0,
     "currency": "SGD"
+  },
+  {
+    "name": "Zhangye Rainbow Bay International Hotel (Bell Tower West Railway Station)",
+    "room_name": "Smart Room (Double Bed) (Floor Heating)",
+    "url": "https://sg.trip.com/hotels/detail/?cityEnName=Zhangye&cityId=663&hotelId=131689329&checkIn=2027-06-24&checkOut=2027-06-27",
+    "last_price": 38.0,
+    "currency": "SGD"
   }
 ]

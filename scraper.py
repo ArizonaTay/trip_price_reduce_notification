@@ -10,6 +10,11 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 load_dotenv()
 
+if __name__ == "__main__":
+    from diag_zhangye import main as _diag_main
+    _diag_main()
+    raise SystemExit(0)
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 PRICES_FILE = "prices.json"
